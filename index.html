@@ -13,7 +13,7 @@
 </head>
 <body>
     <h1>WebRTC Рулетка</h1>
-    
+
     <div class="videos">
         <div>
             <h3>Вы</h3>
@@ -24,26 +24,43 @@
             <video id="remoteVideo" autoplay playsinline></video>
         </div>
     </div>
-    
+
     <br>
     <button id="startBtn">Найти собеседника</button>
     <button id="nextBtn" disabled>Следующий</button>
     <p id="status">Статус: Ожидание...</p>
 
     <script>
-        const SIGNALING_URL = 'ws://localhost:8765';
-        const myId = 'user_' + Math.random().toString(36).substr(2, 9);
+        // Адрес сигнального сервера: берём текущий хост, если страница открыта
+        // через HTTP-сервер из server.py; иначе fallback на localhost.
+        const SIGNALING_URL = (location.protocol === 'http:' || location.protocol === 'https:')
+            ? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:8765`
+            : 'ws://localhost:8765';
+
+        // crypto.randomUUID вместо устаревшего Math.random().substr()
+        const myId = 'user_' + (crypto.randomUUID
+            ? crypto.randomUUID()
+            : Date.now().toString(36) + '-' + Array.from(crypto.getRandomValues(new Uint8Array(8)))
+                .map(b => b.toString(16).padStart(2, '0')).join(''));
+
+        // STUN + TURN (TURN отключён по умолчанию — раскомментируйте и укажите свои реквизиты)
         const rtcConfig = {
             iceServers: [
-                { urls: 'stun:stun.l.google.com:19302' }
+                { urls: 'stun:stun.l.google.com:19302' },
+                // {
+                //     urls: 'turn:your-turn-server.example.com:3478',
+                //     username: 'user',
+                //     credential: 'password'
+                // }
             ]
         };
 
-        let websocket;
-        let peerConnection;
-        let localStream;
+        let websocket = null;
+        let peerConnection = null;
+        let localStream = null;
         let peerId = null;
         let pendingIceCandidates = [];  // Буфер для ICE-кандидатов
+        let isInitiator = false;
 
         const localVideo = document.getElementById('localVideo');
         const remoteVideo = document.getElementById('remoteVideo');
@@ -51,33 +68,61 @@
         const startBtn = document.getElementById('startBtn');
         const nextBtn = document.getElementById('nextBtn');
 
+        function setStatus(text, color = 'gray') {
+            statusEl.innerText = 'Статус: ' + text;
+            statusEl.style.color = color;
+        }
+
         function connectToSignaling() {
+            if (websocket && (websocket.readyState === WebSocket.OPEN ||
+                              websocket.readyState === WebSocket.CONNECTING)) {
+                return; // уже подключены
+            }
+
             websocket = new WebSocket(SIGNALING_URL);
 
             websocket.onopen = () => {
-                statusEl.innerText = 'Подключено к серверу. Регистрация...';
-                websocket.send(JSON.stringify({
-                    type: 'register',
-                    id: myId
-                }));
+                setStatus('Подключено к серверу. Регистрация...');
+                websocket.send(JSON.stringify({ type: 'register', id: myId }));
             };
 
             websocket.onmessage = async (event) => {
-                const data = JSON.parse(event.data);
+                let data;
+                try {
+                    data = JSON.parse(event.data);
+                } catch (e) {
+                    console.error('Некорректное сообщение от сервера:', e);
+                    return;
+                }
                 console.log('Получено:', data);
 
-                if (data.type === 'matched') {
+                if (data.type === 'registered') {
+                    setStatus('В очереди на поиск собеседника...');
+
+                } else if (data.type === 'matched') {
                     peerId = data.peer_id;
-                    statusEl.innerText = 'Собеседник найден! Устанавливаем связь...';
-                    
-                    // Определяем, кто initiator (кто создаёт offer)
-                    // Для простоты: тот, чей id больше — initiator
-                    if (myId > peerId) {
+                    pendingIceCandidates = [];
+                    setStatus('Собеседник найден! Устанавливаем связь...', 'blue');
+
+                    // Детерминированно выбираем initiator: тот, чей id меньше
+                    isInitiator = myId < peerId;
+                    if (isInitiator) {
+                        createPeerConnection();
                         await createOffer();
                     }
-                    // Иначе ждём offer от собеседника
+                    // Иначе ждём offer от собеседника (pc создадим в handleOffer)
+
+                } else if (data.type === 'waiting') {
+                    setStatus('Ищем нового собеседника...');
+
+                } else if (data.type === 'peer-left') {
+                    // Собеседник ушёл или нажал «Следующий»
+                    closePeer();
+                    setStatus('Собеседник отключился. Ищем нового...', 'orange');
+                    // Сервер уже вернул нас в очередь — просто ждём matched
 
                 } else if (data.type === 'offer') {
+                    if (!peerConnection) createPeerConnection();
                     await handleOffer(data.sdp);
 
                 } else if (data.type === 'answer') {
@@ -85,19 +130,30 @@
 
                 } else if (data.type === 'ice-candidate') {
                     await handleIceCandidate(data.candidate);
+
+                } else if (data.type === 'error') {
+                    console.error('Ошибка сервера:', data.message);
+                    setStatus('Ошибка: ' + data.message, 'red');
                 }
             };
 
             websocket.onclose = () => {
-                statusEl.innerText = 'Соединение с сервером закрыто';
+                setStatus('Соединение с сервером закрыто. Обновите страницу.', 'red');
+                startBtn.disabled = false;
+                nextBtn.disabled = true;
+            };
+
+            websocket.onerror = () => {
+                setStatus('Ошибка соединения с сигнальным сервером', 'red');
             };
         }
 
-        async function createOffer() {
+        // Единая фабрика PeerConnection — без дублирования кода
+        function createPeerConnection() {
+            closePeer();
             peerConnection = new RTCPeerConnection(rtcConfig);
             pendingIceCandidates = [];
 
-            // Добавляем видеотреки
             localStream.getTracks().forEach(track => {
                 peerConnection.addTrack(track, localStream);
             });
@@ -105,13 +161,11 @@
             peerConnection.ontrack = (event) => {
                 console.log('Получен трек:', event.track.kind);
                 remoteVideo.srcObject = event.streams[0];
-                statusEl.innerText = 'Видео собеседника получено!';
-                statusEl.style.color = 'green';
+                setStatus('Видео собеседника получено!', 'green');
             };
 
             peerConnection.onicecandidate = (event) => {
-                if (event.candidate) {
-                    console.log('Отправляем ICE-кандидат:', event.candidate.candidate);
+                if (event.candidate && websocket && websocket.readyState === WebSocket.OPEN) {
                     websocket.send(JSON.stringify({
                         type: 'ice-candidate',
                         target: peerId,
@@ -122,69 +176,53 @@
 
             peerConnection.onconnectionstatechange = () => {
                 console.log('Состояние соединения:', peerConnection.connectionState);
+                if (peerConnection.connectionState === 'failed') {
+                    setStatus('Не удалось установить P2P-соединение. Попробуйте ещё раз.', 'red');
+                }
             };
+        }
 
+        function closePeer() {
+            if (peerConnection) {
+                peerConnection.close();
+                peerConnection = null;
+            }
+            remoteVideo.srcObject = null;
+            peerId = null;
+            pendingIceCandidates = [];
+            isInitiator = false;
+        }
+
+        async function createOffer() {
             const offer = await peerConnection.createOffer();
             await peerConnection.setLocalDescription(offer);
 
             websocket.send(JSON.stringify({
                 type: 'offer',
                 target: peerId,
-                sdp: offer
+                sdp: peerConnection.localDescription
             }));
         }
 
         async function handleOffer(offerSdp) {
-            peerConnection = new RTCPeerConnection(rtcConfig);
-            pendingIceCandidates = [];
+            if (!peerConnection) createPeerConnection();
 
-            localStream.getTracks().forEach(track => {
-                peerConnection.addTrack(track, localStream);
-            });
-
-            peerConnection.ontrack = (event) => {
-                console.log('Получен трек:', event.track.kind);
-                remoteVideo.srcObject = event.streams[0];
-                statusEl.innerText = 'Видео собеседника получено!';
-                statusEl.style.color = 'green';
-            };
-
-            peerConnection.onicecandidate = (event) => {
-                if (event.candidate) {
-                    console.log('Отправляем ICE-кандидат:', event.candidate.candidate);
-                    websocket.send(JSON.stringify({
-                        type: 'ice-candidate',
-                        target: peerId,
-                        candidate: event.candidate
-                    }));
-                }
-            };
-
-            peerConnection.onconnectionstatechange = () => {
-                console.log('Состояние соединения:', peerConnection.connectionState);
-            };
-
-            // Устанавливаем remote description (offer)
             await peerConnection.setRemoteDescription(new RTCSessionDescription(offerSdp));
+            await processPendingIceCandidates();
 
-            // Создаём answer
             const answer = await peerConnection.createAnswer();
             await peerConnection.setLocalDescription(answer);
 
             websocket.send(JSON.stringify({
                 type: 'answer',
                 target: peerId,
-                sdp: answer
+                sdp: peerConnection.localDescription
             }));
-
-            // Обрабатываем буферизованные ICE-кандидаты
-            await processPendingIceCandidates();
         }
 
         async function handleAnswer(answerSdp) {
             if (peerConnection) {
                 await peerConnection.setRemoteDescription(new RTCSessionDescription(answerSdp));
-                // Обрабатываем буферизованные ICE-кандидаты
                 await processPendingIceCandidates();
             }
         }
@@ -197,55 +235,50 @@
                     console.error('Ошибка добавления ICE-кандидата:', error);
                 }
             } else {
-                // Буферизуем кандидат
-                console.log('Буферизуем ICE-кандидат');
+                // Буферизуем кандидат до установки remote description
                 pendingIceCandidates.push(candidate);
             }
         }
 
         async function processPendingIceCandidates() {
-            console.log(`Обработка ${pendingIceCandidates.length} буферизованных ICE-кандидатов`);
-            for (const candidate of pendingIceCandidates) {
+            const queue = pendingIceCandidates;
+            pendingIceCandidates = [];
+            for (const candidate of queue) {
                 try {
                     await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
                 } catch (error) {
                     console.error('Ошибка добавления ICE-кандидата:', error);
                 }
             }
-            pendingIceCandidates = [];
         }
 
         startBtn.onclick = async () => {
             try {
-                localStream = await navigator.mediaDevices.getUserMedia({ 
-                    video: true, 
-                    audio: true 
+                localStream = await navigator.mediaDevices.getUserMedia({
+                    video: true,
+                    audio: true
                 });
                 localVideo.srcObject = localStream;
-                statusEl.innerText = 'Камера включена. Ищем собеседника...';
+                setStatus('Камера включена. Ищем собеседника...');
 
                 connectToSignaling();
 
                 startBtn.disabled = true;
                 nextBtn.disabled = false;
-
             } catch (error) {
-                statusEl.innerText = 'Ошибка: ' + error;
-                statusEl.style.color = 'red';
+                setStatus('Ошибка доступа к камере/микрофону: ' + error, 'red');
             }
         };
 
+        // Корректное переподключение без перезагрузки страницы
         nextBtn.onclick = () => {
-            if (peerConnection) {
-                peerConnection.close();
-                peerConnection = null;
+            closePeer();
+            setStatus('Ищем нового собеседника...');
+            if (websocket && websocket.readyState === WebSocket.OPEN) {
+                websocket.send(JSON.stringify({ type: 'next' }));
+            } else {
+                connectToSignaling();
             }
-            remoteVideo.srcObject = null;
-            peerId = null;
-            pendingIceCandidates = [];
-            statusEl.innerText = 'Ищем нового собеседника...';
-            statusEl.style.color = 'gray';
-            location.reload();
         };
     </script>
 </body>
