@@ -82,6 +82,7 @@
             websocket = new WebSocket(SIGNALING_URL);
 
             websocket.onopen = () => {
+                reconnectAttempts = 0; // соединение восстановлено
                 setStatus('Подключено к серверу. Регистрация...');
                 websocket.send(JSON.stringify({ type: 'register', id: myId }));
             };
@@ -115,6 +116,11 @@
                 } else if (data.type === 'waiting') {
                     setStatus('Ищем нового собеседника...');
 
+                } else if (data.type === 'timeout') {
+                    // Долго не могли найти пару — сервер вернул нас из очереди
+                    closePeer();
+                    setStatus((data.message || 'Пара не найдена') + ' Нажмите «Следующий».', 'orange');
+
                 } else if (data.type === 'peer-left') {
                     // Собеседник ушёл или нажал «Следующий»
                     closePeer();
@@ -147,6 +153,21 @@
                 setStatus('Ошибка соединения с сигнальным сервером', 'red');
             };
         }
+
+        // Автопереподключение: если WS упал во время поиска/разговора,
+        // пробуем восстановить соединение с экспоненциальной задержкой
+        let reconnectAttempts = 0;
+        let shouldReconnect = false;
+        setInterval(() => {
+            if (!shouldReconnect) return;
+            if (!websocket || websocket.readyState === WebSocket.CLOSED) {
+                const delay = Math.min(30000, 1000 * Math.pow(2, reconnectAttempts++));
+                setStatus(`Переподключение через ${Math.round(delay / 1000)} c...`, 'orange');
+                setTimeout(() => {
+                    if (shouldReconnect) connectToSignaling();
+                }, delay);
+            }
+        }, 5000);
 
         // Единая фабрика PeerConnection — без дублирования кода
         function createPeerConnection() {
@@ -261,6 +282,7 @@
                 localVideo.srcObject = localStream;
                 setStatus('Камера включена. Ищем собеседника...');
 
+                shouldReconnect = true;   // включаем автопереподключение
                 connectToSignaling();
 
                 startBtn.disabled = true;
