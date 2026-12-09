@@ -1,0 +1,47 @@
+# Развёртывание в одну команду: приложение + TURN-сервер (coturn)
+#
+# Перед запуском задайте переменные в .env (см. .env.example):
+#   DOMAIN, TURN_SECRET, TLS_CERTFILE, TLS_KEYFILE
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8080:8080"   # HTTP (клиент + /healthz + /metrics)
+      - "8765:8765"   # WebSocket/WSS
+    environment:
+      WS_HOST: 0.0.0.0
+      WS_PORT: "8765"
+      HTTP_HOST: 0.0.0.0
+      HTTP_PORT: "8080"
+      MAX_CONNECTIONS: "2000"
+      MATCH_TIMEOUT: "60"
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      CERTFILE: ${TLS_CERTFILE:-}
+      KEYFILE: ${TLS_KEYFILE:-}
+      LOG_JSON: "true"
+    volumes:
+      # сертификаты read-only (для wss:// без reverse-proxy)
+      - ${TLS_DIR:-./certs}:/etc/certs:ro
+    depends_on:
+      coturn:
+        condition: service_started
+
+  coturn:
+    image: coturn/coturn:latest
+    restart: unless-stopped
+    network_mode: host   # TURN требует прямого доступа к диапазону UDP-портов
+    command:
+      - turnserver
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET}
+      - --realm=${DOMAIN}
+      - --external-ip=${PUBLIC_IP}
+      - --min-port=49160
+      - --max-port=49200
+      - --listening-port=3478
+      - --fingerprint
+      - --no-tls
+      - --no-dtls
+      - --lt-cred-mech
+      - --log-file=stdout
